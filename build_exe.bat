@@ -1,5 +1,5 @@
 @echo off
-title InfillPurgeSaver EXE Builder (v1.1)
+title InfillPurgeSaver EXE Builder (v1.2)
 echo ============================================
 echo  Building InfillPurgeSaver.exe (Dual-Mode)
 echo ============================================

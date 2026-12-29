@@ -1,264 +1,17 @@
 import os
 import sys
-import re
-import zipfile
-import shutil
-import tempfile
 import threading
 import subprocess
 import tkinter as tk
 from tkinter import filedialog, messagebox
+
+from purge_core import MIN_PURGE_MM, process_3mf, process_raw_gcode_in_place
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
     HAS_DND = True
 except ImportError:
     HAS_DND = False
-
-
-def process_gcode_lines(lines, safety_prime_mm=12.0, allow_inner_walls=False):
-    layers = []
-    current_layer = []
-    for line in lines:
-        if line.startswith("; CHANGE_LAYER") and current_layer:
-            layers.append(current_layer)
-            current_layer = [line]
-        else:
-            current_layer.append(line)
-    if current_layer:
-        layers.append(current_layer)
-
-    original_purge_mm = 0.0
-    total_purge_saved_mm = 0.0
-    swap_layers_modified = 0
-    processed_lines = []
-
-    target_features = ["Sparse infill", "Internal solid infill"]
-    if allow_inner_walls:
-        target_features.append("Inner wall")
-
-    for layer in layers:
-        has_swap = any(re.match(r"^M620\s+S\d+", l.strip()) for l in layer)
-        if not has_swap:
-            processed_lines.extend(layer)
-            continue
-
-        target_e = 0.0
-        in_target = False
-        for l in layer:
-            s = l.strip()
-            if s.startswith("; FEATURE:"):
-                in_target = any(feat in s for feat in target_features)
-            elif in_target and s.startswith("G1 ") and " E" in s:
-                m = re.search(r"E([-+]?\d*\.?\d+)", s)
-                if m:
-                    val = float(m.group(1))
-                    if val > 0:
-                        target_e += val
-
-        in_swap_block = False
-        layer_orig_purge = 0.0
-        for l in layer:
-            s = l.strip()
-            if re.match(r"^M620\s+S\d+", s):
-                in_swap_block = True
-            elif s.startswith("M621"):
-                in_swap_block = False
-            elif in_swap_block and s.startswith("G1 ") and " E" in s and " X" not in s and " Y" not in s:
-                m = re.search(r"E([-+]?\d*\.?\d+)", s)
-                if m and float(m.group(1)) > 0:
-                    layer_orig_purge += float(m.group(1))
-
-        original_purge_mm += layer_orig_purge
-
-        if target_e <= 0.5 or layer_orig_purge <= 0:
-            processed_lines.extend(layer)
-            continue
-
-        remaining_budget = target_e
-        prime_kept = 0.0
-        in_swap_block = False
-        layer_saved = 0.0
-        new_layer = []
-
-        for l in layer:
-            s = l.strip()
-            if re.match(r"^M620\s+S\d+", s):
-                in_swap_block = True
-                new_layer.append(l)
-                continue
-            elif s.startswith("M621"):
-                in_swap_block = False
-                new_layer.append(l)
-                continue
-
-            if in_swap_block and s.startswith("G1 ") and " E" in s and " X" not in s and " Y" not in s:
-                m = re.search(r"E([-+]?\d*\.?\d+)", s)
-                if m:
-                    e_val = float(m.group(1))
-                    if e_val > 0 and remaining_budget > 0:
-                        if prime_kept < safety_prime_mm:
-                            needed_prime = safety_prime_mm - prime_kept
-                            if e_val <= needed_prime:
-                                prime_kept += e_val
-                                new_layer.append(l)
-                                continue
-                            else:
-                                purgeable = e_val - needed_prime
-                                prime_kept = safety_prime_mm
-                                saved_here = min(purgeable, remaining_budget)
-                                remaining_budget -= saved_here
-                                layer_saved += saved_here
-                                final_e = e_val - saved_here
-                                updated = re.sub(r"E[-+]?\d*\.?\d+", f"E{final_e:.4f}", l, count=1)
-                                new_layer.append(updated)
-                                continue
-
-                        if e_val <= remaining_budget:
-                            remaining_budget -= e_val
-                            layer_saved += e_val
-                            new_layer.append(f"; [InfillPurgeSaver] Rerouted {e_val:.2f}mm purge into infill\n")
-                            continue
-                        else:
-                            reduced_e = e_val - remaining_budget
-                            layer_saved += remaining_budget
-                            remaining_budget = 0.0
-                            updated = re.sub(r"E[-+]?\d*\.?\d+", f"E{reduced_e:.4f}", l, count=1)
-                            new_layer.append(updated)
-                            continue
-
-            new_layer.append(l)
-
-        if layer_saved > 0:
-            total_purge_saved_mm += layer_saved
-            swap_layers_modified += 1
-
-        header_block = []
-        priority_blocks = []
-        other_blocks = []
-        current_feature_name = None
-        current_feature_lines = []
-
-        for l in new_layer:
-            s = l.strip()
-            if s.startswith("; FEATURE:"):
-                if current_feature_name is not None:
-                    if any(feat in current_feature_name for feat in target_features):
-                        priority_blocks.extend(current_feature_lines)
-                    else:
-                        other_blocks.extend(current_feature_lines)
-                current_feature_name = s
-                current_feature_lines = [l]
-            else:
-                if current_feature_name is None:
-                    header_block.append(l)
-                else:
-                    current_feature_lines.append(l)
-
-        if current_feature_name is not None:
-            if any(feat in current_feature_name for feat in target_features):
-                priority_blocks.extend(current_feature_lines)
-            else:
-                other_blocks.extend(current_feature_lines)
-
-        processed_lines.extend(header_block + priority_blocks + other_blocks)
-
-    orig_g = original_purge_mm * 0.00298
-    saved_g = total_purge_saved_mm * 0.00298
-    new_g = max(0.0, orig_g - saved_g)
-
-    return processed_lines, {
-        "orig_mm": original_purge_mm,
-        "saved_mm": total_purge_saved_mm,
-        "orig_g": orig_g,
-        "new_g": new_g,
-        "saved_g": saved_g,
-        "layers_modified": swap_layers_modified,
-    }
-
-
-def process_raw_gcode_in_place(gcode_path, safety_prime_mm=12.0, allow_inner_walls=False):
-    with open(gcode_path, "r", encoding="utf-8", errors="ignore") as f:
-        lines = f.readlines()
-
-    new_lines, stats = process_gcode_lines(
-        lines,
-        safety_prime_mm=safety_prime_mm,
-        allow_inner_walls=allow_inner_walls,
-    )
-
-    summary_comment = (
-        f"; [InfillPurgeSaver] Modified {stats['layers_modified']} swap layers | "
-        f"Saved {stats['saved_g']:.2f}g ({stats['saved_mm']:.0f}mm) purge waste\n"
-    )
-    new_lines.insert(0, summary_comment)
-
-    with open(gcode_path, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)
-
-    return stats
-
-
-def process_3mf(input_path, safety_prime_mm=12.0, allow_inner_walls=False, log_cb=None):
-    if not os.path.isfile(input_path) or not input_path.lower().endswith(".3mf"):
-        raise ValueError("Please provide a valid Bambu Studio .gcode.3mf file.")
-
-    temp_dir = tempfile.mkdtemp()
-    try:
-        if log_cb:
-            log_cb(f"Extracting {os.path.basename(input_path)}...")
-        with zipfile.ZipFile(input_path, "r") as zf:
-            zf.extractall(temp_dir)
-
-        metadata_dir = os.path.join(temp_dir, "Metadata")
-        gcode_files = sorted([
-            f for f in os.listdir(metadata_dir)
-            if f.startswith("plate_") and f.endswith(".gcode")
-        ]) if os.path.exists(metadata_dir) else []
-
-        if not gcode_files:
-            raise ValueError(
-                "No sliced G-code found inside this .3mf file!\n\n"
-                "Tip: Use the '1-Click Slicer Plugin' mode above so you never have to export files manually."
-            )
-
-        totals = {"orig_mm": 0.0, "saved_mm": 0.0, "orig_g": 0.0, "new_g": 0.0, "saved_g": 0.0, "layers_modified": 0}
-
-        for gf in gcode_files:
-            if log_cb:
-                log_cb(f"Analyzing toolchanges in {gf}...")
-            gpath = os.path.join(metadata_dir, gf)
-            with open(gpath, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()
-
-            new_lines, stats = process_gcode_lines(
-                lines,
-                safety_prime_mm=safety_prime_mm,
-                allow_inner_walls=allow_inner_walls,
-            )
-            for k in totals:
-                totals[k] += stats[k]
-
-            with open(gpath, "w", encoding="utf-8") as f:
-                f.writelines(new_lines)
-
-        base, _ = os.path.splitext(input_path)
-        if base.endswith(".gcode"):
-            base = base[:-6]
-        output_path = f"{base}_infill_saved.gcode.3mf"
-
-        if log_cb:
-            log_cb("Repackaging modified .gcode.3mf...")
-        with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for root_dir, _, files in os.walk(temp_dir):
-                for file in files:
-                    full_path = os.path.join(root_dir, file)
-                    rel_path = os.path.relpath(full_path, temp_dir)
-                    zf.write(full_path, rel_path)
-
-        return output_path, totals
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def get_exe_path():
@@ -270,7 +23,7 @@ def get_exe_path():
 class PurgeSaverApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("InfillPurgeSaver v1.1 - 1-Click Bambu AMS Waste Reducer")
+        self.root.title("InfillPurgeSaver v1.2 - 1-Click Bambu AMS Waste Reducer")
         self.root.geometry("580x620")
         self.root.resizable(False, False)
         self.root.configure(bg="#181A1B")
@@ -303,7 +56,7 @@ class PurgeSaverApp:
         ).pack(anchor="w")
         tk.Label(
             header,
-            text="Reroutes AMS color-swap poop into hidden infill automatically on every slice.",
+            text="Trims AMS color-swap poop when hidden infill is printed straight after the swap.",
             font=("Segoe UI", 9), bg=bg, fg=muted_fg
         ).pack(anchor="w", pady=(2, 0))
 
@@ -320,10 +73,10 @@ class PurgeSaverApp:
         steps_text = (
             "1. Click 'Copy Script Path' below.\n"
             "2. In Bambu Studio: turn on Advanced -> Process -> Others -> Post-processing Scripts.\n"
-            "3. Paste the path & save preset. Now every time you click 'Slice Plate', it runs automatically!"
+            "3. Paste the path & save preset. Now it runs automatically on every slice."
         )
         tk.Label(
-            plugin_frame, text=steps_text, font=("Segoe UI", 8.5),
+            plugin_frame, text=steps_text, font=("Segoe UI", 8),
             bg=card_bg, fg=text_fg, justify="left"
         ).pack(anchor="w", padx=14, pady=(0, 8))
 
@@ -332,7 +85,7 @@ class PurgeSaverApp:
 
         self.script_cmd_var = tk.StringVar(value=self._build_cli_command())
         path_entry = tk.Entry(
-            path_row, textvariable=self.script_cmd_var, font=("Consolas", 8.5),
+            path_row, textvariable=self.script_cmd_var, font=("Consolas", 8),
             bg="#121415", fg=muted_fg, relief="flat", readonlybackground="#121415", state="readonly"
         )
         path_entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 8))
@@ -351,27 +104,27 @@ class PurgeSaverApp:
         row1 = tk.Frame(settings_frame, bg=card_bg)
         row1.pack(fill="x", padx=14, pady=(10, 4))
         tk.Label(
-            row1, text="Nozzle Prime Safety Buffer (mm):",
+            row1, text="Minimum Purge Kept Per Swap (mm):",
             font=("Segoe UI", 9, "bold"), bg=card_bg, fg=text_fg
         ).pack(side="left")
         self.prime_val_label = tk.Label(
-            row1, text="12 mm (Recommended)", font=("Segoe UI", 9), bg=card_bg, fg=accent
+            row1, text="24 mm", font=("Segoe UI", 9), bg=card_bg, fg=accent
         )
         self.prime_val_label.pack(side="right")
 
         self.prime_slider = tk.Scale(
-            settings_frame, from_=0, to=25, orient="horizontal",
+            settings_frame, from_=24, to=80, orient="horizontal",
             bg=card_bg, fg=text_fg, highlightthickness=0, troughcolor="#181A1B",
             activebackground=accent, showvalue=False, command=self._on_setting_change
         )
-        self.prime_slider.set(12)
+        self.prime_slider.set(24)
         self.prime_slider.pack(fill="x", padx=14, pady=(0, 4))
 
         chk = tk.Checkbutton(
             settings_frame,
-            text="Also allow flushing into Inner Walls (more savings, requires 3+ wall loops)",
+            text="Also allow flushing into Inner Walls (old color may show through, needs 3+ loops)",
             variable=self.allow_inner_var,
-            font=("Segoe UI", 8.5),
+            font=("Segoe UI", 8),
             bg=card_bg, fg=muted_fg, selectcolor="#181A1B",
             activebackground=card_bg, activeforeground=text_fg,
             command=lambda: self._on_setting_change(self.prime_slider.get())
@@ -390,7 +143,7 @@ class PurgeSaverApp:
         self.drop_btn = tk.Button(
             drop_frame,
             text=drop_label,
-            font=("Segoe UI", 9.5, "bold"),
+            font=("Segoe UI", 9, "bold"),
             bg="#2C3032",
             fg=text_fg,
             activebackground="#383C3E",
@@ -426,7 +179,7 @@ class PurgeSaverApp:
         # Log Box
         self.log_text = tk.Text(
             self.root, height=3, bg="#121415", fg=muted_fg,
-            font=("Consolas", 8.5), relief="flat", padx=10, pady=6, state="disabled"
+            font=("Consolas", 8), relief="flat", padx=10, pady=6, state="disabled"
         )
         self.log_text.pack(fill="x", padx=22, pady=(4, 8))
         self.log("Ready! Copy the script path into Bambu Studio for automatic slicing.")
@@ -451,7 +204,7 @@ class PurgeSaverApp:
 
     def _build_cli_command(self):
         exe = get_exe_path()
-        prime = int(self.prime_slider.get()) if hasattr(self, "prime_slider") else 12
+        prime = int(self.prime_slider.get()) if hasattr(self, "prime_slider") else 24
         inner_flag = " --inner" if (hasattr(self, "allow_inner_var") and self.allow_inner_var.get()) else ""
         if getattr(sys, "frozen", False):
             return f'"{exe}" --prime {prime}{inner_flag}'
@@ -459,8 +212,7 @@ class PurgeSaverApp:
 
     def _on_setting_change(self, val):
         v = int(float(val))
-        tag = " (Recommended)" if 10 <= v <= 15 else (" (Risky)" if v < 5 else "")
-        self.prime_val_label.config(text=f"{v} mm{tag}")
+        self.prime_val_label.config(text=f"{v} mm")
         self.script_cmd_var.set(self._build_cli_command())
 
     def copy_script_path(self):
@@ -522,7 +274,9 @@ class PurgeSaverApp:
         self.new_var.set(f"{new_g:.1f} g")
         self.saved_var.set(f"{saved_g:.1f} g ({pct:.0f}%)")
 
-        self.log(f"Modified {stats['layers_modified']} swap layers. Saved {saved_g:.1f}g ({stats['saved_mm']:.0f}mm)!")
+        self.log(f"Trimmed {stats['swaps_trimmed']} of {stats['swaps_total']} swaps. Saved {saved_g:.1f}g ({stats['saved_mm']:.0f}mm).")
+        for reason, count in stats["skipped"].most_common():
+            self.log(f"Left {count} swaps alone: {reason}")
         self.log(f"Saved: {os.path.basename(out_path)}")
 
         self.drop_btn.config(
@@ -553,7 +307,7 @@ class PurgeSaverApp:
 def run_cli_postprocessor(args):
     # Bambu Studio passes the temporary .gcode file path as the final argument
     gcode_file = None
-    prime_mm = 12.0
+    prime_mm = MIN_PURGE_MM
     allow_inner = False
 
     i = 0
